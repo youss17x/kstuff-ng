@@ -29,8 +29,7 @@ int fpkg_bootstrap_decode_deci_result(
         struct fpkg_bootstrap_worker_result *result) {
     if (!deci || !result || deci->nonce != nonce ||
         (deci->marker != FPKG_BOOTSTRAP_RESULT_MARKER &&
-         deci->marker != FPKG_BOOTSTRAP_RESULT_RESTORED &&
-         deci->marker != FPKG_BOOTSTRAP_RESULT_HOOK_LIVE))
+         deci->marker != FPKG_BOOTSTRAP_RESULT_RESTORED))
         return -1;
     memset(result, 0, sizeof(*result));
     result->nonce = deci->nonce;
@@ -58,8 +57,6 @@ struct fpkg_bootstrap_result fpkg_bootstrap_result_from_worker(
     result.publications = reply->publications;
     result.restored =
         reply->marker == FPKG_BOOTSTRAP_RESULT_RESTORED;
-    result.hook_live =
-        reply->marker == FPKG_BOOTSTRAP_RESULT_HOOK_LIVE;
     return result;
 }
 
@@ -102,9 +99,6 @@ int fpkg_bootstrap_result_valid(const struct fpkg_bootstrap_result *result,
     case FPKG_BOOTSTRAP_MSGBUF_TABLE:
         return result->status == 0 && result->verified == count &&
                result->restored == 1 && result->publications == 4;
-    case FPKG_BOOTSTRAP_MSGBUF_CODE:
-        return result->status == 0 && result->verified == count &&
-               result->hook_live == 1 && result->publications == 3;
     }
     return 0;
 }

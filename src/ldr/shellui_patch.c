@@ -16,6 +16,7 @@
 #include <ps5/kernel.h>
 #include <ps5/mdbg.h>
 
+#include "libkernel_getpid.h"
 #include "utils.h"
 
 enum { PID_LOOKUP_ERROR = -2, PID_NOT_FOUND = -1 };
@@ -236,20 +237,12 @@ restore:
     return res;
 }
 
-static int replace_function(int pid, uint32_t handle, const char *nid,
+static int replace_function(int pid, uint64_t function_address, const char *nid,
                             const void *hook_func, size_t hook_func_size,
-                            bool needs_syscall) {
-    static const uint8_t getpid_syscall_stub[] = {
-        0x48, 0xc7, 0xc0, 0x14, 0x00, 0x00, 0x00, // mov rax, 20
-        0x49, 0x89, 0xca, 0x0f, 0x05, 0x72, 0x01, 0xc3
-    };
-
-    LOG_PRINTF("replace_function: resolving %s pid=%d\n", nid, pid);
-    uint64_t function_address = kernel_dynlib_resolve(pid, handle, nid);
+                            uint64_t syscall_gadget) {
     if (function_address < 0x10000 ||
         function_address >= 0x0000800000000000ull) {
-        LOG_PRINTF("replace_function: kernel_dynlib_resolve(handle=0x%x, %s) failed\n",
-                   handle, nid);
+        LOG_PRINTF("replace_function: invalid address for %s pid=%d\n", nid, pid);
         return -1;
     }
     LOG_PRINTF("replace_function: %s resolved to 0x%lx\n", nid, function_address);
@@ -271,30 +264,18 @@ static int replace_function(int pid, uint32_t handle, const char *nid,
         if (word == HOOK_SYSCALL_ADDRESS_PLACEHOLDER)
             placeholders++;
     }
-    if (placeholders != (size_t)needs_syscall) {
+    if (placeholders != (size_t)(syscall_gadget != 0)) {
         LOG_PRINTF("replace_function: syscall placeholder mismatch for %s\n", nid);
         return -1;
     }
 
-    if (needs_syscall) {
-        uint64_t getpid = kernel_dynlib_resolve(pid, 0x2001, "HoLVWNanBBc");
-        uint8_t stub[sizeof(getpid_syscall_stub)];
-        if (getpid < 0x10000 || getpid >= 0x0000800000000000ull) {
-            LOG_PUTS("replace_function: kernel_dynlib_resolve(getpid) failed");
-            return -1;
-        }
-        if (mdbg_copyout(pid, getpid, stub, sizeof(stub)) ||
-            memcmp(stub, getpid_syscall_stub, sizeof(stub))) {
-            LOG_PUTS("replace_function: libkernel syscall stub mismatch");
-            return -1;
-        }
-        uint64_t remote_syscall_gadget_address = getpid + 10;
+    if (syscall_gadget) {
         for (size_t i = 0; i + sizeof(uint64_t) <= hook_func_size; i++) {
             uint64_t word;
             memcpy(&word, hook_func_copy + i, sizeof(word));
             if (word == HOOK_SYSCALL_ADDRESS_PLACEHOLDER)
-                memcpy(hook_func_copy + i, &remote_syscall_gadget_address,
-                       sizeof(remote_syscall_gadget_address));
+                memcpy(hook_func_copy + i, &syscall_gadget,
+                       sizeof(syscall_gadget));
         }
     }
 
@@ -358,7 +339,18 @@ static int replace_function(int pid, uint32_t handle, const char *nid,
 
     if (userland_copyin(pid, jump, function_address, sizeof(jump))) {
         LOG_PUTS("replace_function: userland_copyin(jump) failed");
-        return -1;
+        uint8_t published[sizeof(jump)];
+        if (!mdbg_copyout(pid, function_address, published, sizeof(published))) {
+            if (!memcmp(published, jump, sizeof(jump)))
+                return 0;
+            if (!memcmp(published, entry, sizeof(entry))) {
+                kstuff_remote_syscall(pid, SYS_munmap, remote_func_addr,
+                                      hook_func_size, 0, 0, 0, 0);
+                return -1;
+            }
+        }
+        LOG_PUTS("replace_function: uncertain jump; retry only after ShellUI restart");
+        return -2;
     }
     return 0;
 }
@@ -372,7 +364,7 @@ __syscall_for_hook(uint64_t number, uint64_t a1, uint64_t a2, uint64_t a3,
         "movq %[arg1], %%rdi\n\t"
         "movq %[arg2], %%rsi\n\t"
         "movq %[arg3], %%rdx\n\t"
-        "movq %[arg4], %%r10\n\t"
+        "movq %[arg4], %%rcx\n\t"
         "movq %[arg5], %%r8\n\t"
         "movq %[arg6], %%r9\n\t"
         "movabsq %[gadget], %%r11\n\t"
@@ -437,106 +429,171 @@ DECLARE_HOOK(int, libkernel_sceKernelGetHwSerialNumber_hook, (char *serial)) {
     return 0;
 }
 
-/* ---------- Trophy patch (unchanged logic, kept simple) ---------- */
+/* A pending process or module is retried by the process watcher. */
+struct shellui_patch_progress {
+    pid_t pid;
+    uint64_t proc;
+    unsigned attempts;
+    unsigned kit_attempts;
+    bool kit_device_info;
+    bool kit_expiration;
+    bool blocked;
+};
 
-static int patch_shellui(int pid) {
-    // make Sce.Vsh.Np.TrophyAccessor.Utils::IsOnlineModeAvailable always return false
-    uint32_t libSceNpTrophy_handle = -1;
-    for (int i = 0; i < 60; i++) {
-        if (kernel_dynlib_handle(pid, "libSceNpTrophy.sprx", &libSceNpTrophy_handle) == 0)
-            break;
-        usleep(500000);
-    }
-    if (libSceNpTrophy_handle == (uint32_t)-1) {
-        LOG_PUTS("Failed to get libSceNpTrophy handle, patch_shellui failed");
-        return -1;
-    }
+static bool shellui_same_process(const struct shellui_patch_progress *progress) {
+    return progress->proc && kernel_get_proc(progress->pid) == progress->proc;
+}
 
-    uint64_t sceNpTrophySystemIsServerAvailable_offset =
-        kernel_dynlib_resolve(pid, libSceNpTrophy_handle, "-qjm2fFE64M");
-    if (sceNpTrophySystemIsServerAvailable_offset == 0) {
-        LOG_PUTS("kernel_dynlib_resolve(sceNpTrophySystemIsServerAvailable) failed");
-        return -1;
-    }
+static void shellui_progress_reset(struct shellui_patch_progress *progress,
+                                   pid_t pid, uint64_t proc) {
+    progress->pid = pid;
+    progress->proc = proc;
+    progress->attempts = 0;
+    progress->kit_attempts = 0;
+    progress->blocked = false;
+    bool is_kit = sceKernelIsTestKit() || sceKernelIsDevKit();
+    progress->kit_device_info = is_kit &&
+        !if_exists("/data/.kstuff_disable_shellui_device_info_redact_patch");
+    progress->kit_expiration = is_kit &&
+        !if_exists("/data/.kstuff_disable_shellui_kit_expiration_patch");
+}
 
-    uint32_t libSceNpTrophy2_handle = -1;
-    for (int i = 0; i < 60; i++) {
-        if (kernel_dynlib_handle(pid, "libSceNpTrophy2.sprx", &libSceNpTrophy2_handle) == 0)
-            break;
-        usleep(500000);
-    }
-    if (libSceNpTrophy2_handle == (uint32_t)-1) {
-        LOG_PUTS("Failed to get libSceNpTrophy2 handle, patch_shellui failed");
-        return -1;
-    }
-
-    uint64_t sceNpTrophy2SystemIsServerAvailable_offset =
-        kernel_dynlib_resolve(pid, libSceNpTrophy2_handle, "7xSkVM0yhV0");
-    if (sceNpTrophy2SystemIsServerAvailable_offset == 0) {
-        LOG_PUTS("kernel_dynlib_resolve(sceNpTrophy2SystemIsServerAvailable) failed");
-        return -1;
-    }
-
-    const uint8_t fake_sceNpTrophySystemIsServerAvailable[] = {
+static bool patch_shellui(struct shellui_patch_progress *progress) {
+    static const uint8_t trophy_stub[] = {
         0xC6, 0x07, 0x00,   // mov byte ptr [rdi], 0
         0x31, 0xC0,         // xor eax, eax
         0xC3                // ret
     };
+    const struct {
+        bool enabled;
+        const char *nid;
+        const void *code;
+        size_t size;
+        bool needs_syscall;
+    } hooks[] = {
+        {progress->kit_device_info, "X86Q0qQJ1m0", /* __sys_netgetiflist */
+         HOOK_START(libkernel___sys_netgetiflist_hook),
+         HOOK_SIZE(libkernel___sys_netgetiflist_hook), true},
+        {progress->kit_device_info, "PgGve9EvhPE", /* sceKernelGetHwSerialNumber */
+         HOOK_START(libkernel_sceKernelGetHwSerialNumber_hook),
+         HOOK_SIZE(libkernel_sceKernelGetHwSerialNumber_hook), false},
+        {progress->kit_expiration, "PfccT7qURYE", /* ioctl */
+         HOOK_START(libkernel_ioctl_hook),
+         HOOK_SIZE(libkernel_ioctl_hook), true},
+    };
+    uint64_t hook_addresses[sizeof(hooks) / sizeof(hooks[0])] = {0};
+    struct {
+        const char *module;
+        const char *nid;
+        const char *label;
+        uint64_t address;
+    } trophies[] = {
+        {"libSceNpTrophy.sprx", "-qjm2fFE64M", /* sceNpTrophySystemIsServerAvailable */
+         "sceNpTrophySystemIsServerAvailable", 0},
+        {"libSceNpTrophy2.sprx", "7xSkVM0yhV0", /* sceNpTrophy2SystemIsServerAvailable */
+         "sceNpTrophy2SystemIsServerAvailable", 0},
+    };
+    uint64_t syscall_gadget = 0;
+    const char *pending = NULL;
+    int pid = progress->pid;
 
-    if (userland_copyin(pid, fake_sceNpTrophySystemIsServerAvailable,
-                        sceNpTrophySystemIsServerAvailable_offset,
-                        sizeof(fake_sceNpTrophySystemIsServerAvailable))) {
-        LOG_PUTS("Failed to patch sceNpTrophySystemIsServerAvailable");
-        return -1;
+    if (progress->blocked)
+        return false;
+    if (!shellui_same_process(progress)) {
+        pending = "ShellUI process";
+        goto retry;
     }
-    if (userland_copyin(pid, fake_sceNpTrophySystemIsServerAvailable,
-                        sceNpTrophy2SystemIsServerAvailable_offset,
-                        sizeof(fake_sceNpTrophySystemIsServerAvailable))) {
-        LOG_PUTS("Failed to patch sceNpTrophy2SystemIsServerAvailable");
-        return -1;
-    }
 
-    /* ---------- Kit-only device-info / expiration hooks ---------- */
-    int is_kit = (sceKernelIsTestKit() || sceKernelIsDevKit());
-
-    if (is_kit &&
-        !if_exists("/data/.kstuff_disable_shellui_device_info_redact_patch")) {
-
-        if (replace_function(pid, 0x2001, "X86Q0qQJ1m0",
-                             HOOK_START(libkernel___sys_netgetiflist_hook),
-                             HOOK_SIZE(libkernel___sys_netgetiflist_hook), true)) {
-            LOG_PUTS("replace_function(__sys_netgetiflist) failed");
-            return -1;
+    /* Resolve everything before modifying the process. */
+    for (size_t i = 0; i < sizeof(trophies) / sizeof(trophies[0]); ++i) {
+        uint32_t handle;
+        if (kernel_dynlib_handle(pid, trophies[i].module, &handle)) {
+            pending = trophies[i].module;
+            goto retry;
         }
-        LOG_PUTS("Successfully hooked libkernel __sys_netgetiflist");
-
-        if (replace_function(pid, 0x2001, "PgGve9EvhPE",
-                             HOOK_START(libkernel_sceKernelGetHwSerialNumber_hook),
-                             HOOK_SIZE(libkernel_sceKernelGetHwSerialNumber_hook), false)) {
-            LOG_PUTS("replace_function(sceKernelGetHwSerialNumber) failed");
-            return -1;
+        trophies[i].address = kernel_dynlib_resolve(pid, handle,
+                                                   trophies[i].nid);
+        if (trophies[i].address < 0x10000 ||
+            trophies[i].address >= 0x0000800000000000ull) {
+            pending = trophies[i].label;
+            goto retry;
         }
-        LOG_PUTS("Successfully hooked libkernel sceKernelGetHwSerialNumber");
     }
-
-    if (is_kit &&
-        !if_exists("/data/.kstuff_disable_shellui_kit_expiration_patch")) {
-
-        if (replace_function(pid, 0x2001, "PfccT7qURYE",
-                             HOOK_START(libkernel_ioctl_hook),
-                             HOOK_SIZE(libkernel_ioctl_hook), true)) {
-            LOG_PUTS("replace_function(ioctl) failed");
-            return -1;
+    for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); ++i) {
+        if (!hooks[i].enabled)
+            continue;
+        hook_addresses[i] = kernel_dynlib_resolve(pid, 0x2001, hooks[i].nid);
+        if (hook_addresses[i] < 0x10000 ||
+            hook_addresses[i] >= 0x0000800000000000ull) {
+            pending = "kit function";
+            goto retry;
         }
-        LOG_PUTS("Successfully hooked libkernel ioctl");
+    }
+    if (progress->kit_device_info || progress->kit_expiration) {
+        uint64_t getpid_address = kernel_dynlib_resolve(pid, 0x2001,
+                                                        LIBKERNEL_GETPID_NID);
+        uint8_t actual_stub[sizeof(libkernel_getpid_stub)];
+        syscall_gadget = libkernel_getpid_trampoline_address(getpid_address);
+        if (!syscall_gadget ||
+            mdbg_copyout(pid, getpid_address, actual_stub,
+                         sizeof(actual_stub)) ||
+            !libkernel_getpid_stub_matches(actual_stub)) {
+            pending = "libkernel syscall stub";
+            goto retry;
+        }
+    }
+    if (!shellui_same_process(progress)) {
+        pending = "ShellUI process";
+        goto retry;
     }
 
-    if (is_kit) {
-        LOG_PUTS("Successfully patched SceShellUI (testkit/devkit)");
-    } else {
-        LOG_PUTS("Successfully patched SceShellUI trophy IsServerAvailable");
+    if (progress->kit_device_info || progress->kit_expiration) {
+        unsigned attempt = progress->kit_attempts++;
+        if (attempt >= 5 && attempt % 5) {
+            pending = "kit retry";
+            goto retry;
+        }
+        for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); ++i) {
+            if (!hooks[i].enabled)
+                continue;
+            if (!shellui_same_process(progress)) {
+                pending = "ShellUI process";
+                goto retry;
+            }
+            int result = replace_function(pid, hook_addresses[i], hooks[i].nid,
+                                          hooks[i].code, hooks[i].size,
+                                          hooks[i].needs_syscall ? syscall_gadget : 0);
+            if (result == -2) {
+                progress->blocked = true;
+                return false;
+            }
+            if (result) {
+                pending = "kit hook";
+                goto retry;
+            }
+        }
+        progress->kit_attempts = 0;
     }
-    return 0;
+
+    if (!shellui_same_process(progress)) {
+        pending = "ShellUI process";
+        goto retry;
+    }
+    // make Sce.Vsh.Np.TrophyAccessor.Utils::IsOnlineModeAvailable always return false
+    for (size_t i = 0; i < sizeof(trophies) / sizeof(trophies[0]); ++i) {
+        if (userland_copyin(pid, trophy_stub, trophies[i].address,
+                            sizeof(trophy_stub))) {
+            pending = trophies[i].label;
+            goto retry;
+        }
+    }
+    LOG_PRINTF("Successfully patched SceShellUI (pid %d)\n", pid);
+    return true;
+
+retry:
+    if (++progress->attempts == 5 || progress->attempts % 30 == 0)
+        LOG_PRINTF("ShellUI pid %d patch pending: %s\n", pid, pending);
+    return false;
 }
 
 /* ---------- find_pid (new version kept) ---------- */
@@ -604,22 +661,29 @@ typedef struct app_info {
 
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 
-static bool patch_new_shellui(pid_t pid, pid_t *patched_pid) {
-    if (pid <= 0 || pid == *patched_pid) {
-        return true;
-    }
-
-    LOG_PRINTF("Patching shellui instance (pid %d)...\n", pid);
-    if (patch_shellui(pid) != 0) {
+static bool patch_new_shellui(pid_t pid, pid_t *patched_pid,
+                              struct shellui_patch_progress *progress) {
+    if (pid <= 0)
         return false;
+    uint64_t proc = kernel_get_proc(pid);
+    if (!proc)
+        return false;
+    if (progress->pid != pid || progress->proc != proc) {
+        shellui_progress_reset(progress, pid, proc);
+        *patched_pid = PID_NOT_FOUND;
+        LOG_PRINTF("Patching shellui instance (pid %d)...\n", pid);
     }
-
+    if (pid == *patched_pid)
+        return true;
+    if (!patch_shellui(progress))
+        return false;
     *patched_pid = pid;
     return true;
 }
 
 static void *shellui_patch_thread(void *arg) {
     pid_t patched_pid = -1;
+    struct shellui_patch_progress progress = {.pid = PID_NOT_FOUND};
     pid_t syscore_pid = -1;
     int retry_checks = 0;
     bool retry_until_patched = false;
@@ -640,7 +704,7 @@ static void *shellui_patch_thread(void *arg) {
             if (syscore_pid < 0) {
                 pid_t shellui_pid = find_pid("SceShellUI");
                 if (shellui_pid > 0) {
-                    retry_until_patched = !patch_new_shellui(shellui_pid, &patched_pid);
+                    retry_until_patched = !patch_new_shellui(shellui_pid, &patched_pid, &progress);
                     retry_checks = 0;
                 }
                 sleep(1);
@@ -661,7 +725,7 @@ static void *shellui_patch_thread(void *arg) {
 
             pid_t shellui_pid = find_pid("SceShellUI");
             if (shellui_pid > 0) {
-                retry_until_patched = !patch_new_shellui(shellui_pid, &patched_pid);
+                retry_until_patched = !patch_new_shellui(shellui_pid, &patched_pid, &progress);
                 retry_checks = 0;
             } else if (shellui_pid == PID_LOOKUP_ERROR) {
                 retry_until_patched = true;
@@ -689,12 +753,10 @@ static void *shellui_patch_thread(void *arg) {
             if (shellui_pid == PID_LOOKUP_ERROR) {
                 retry_until_patched = true;
                 retry_checks = 0;
-            } else if (shellui_pid > 0 && shellui_pid != patched_pid) {
-                retry_until_patched = !patch_new_shellui(shellui_pid, &patched_pid);
+            } else if (shellui_pid > 0) {
+                retry_until_patched = !patch_new_shellui(shellui_pid, &patched_pid, &progress);
                 retry_checks = 0;
             } else {
-                if (shellui_pid > 0 && shellui_pid == patched_pid)
-                    retry_until_patched = false;
                 if (retry_checks > 0)
                     --retry_checks;
             }
@@ -716,6 +778,7 @@ static void *shellui_patch_thread(void *arg) {
             kq = -1;
             syscore_pid = -1;
             patched_pid = -1;
+            progress.pid = PID_NOT_FOUND;
             retry_checks = 0;
             retry_until_patched = false;
             continue;
@@ -741,7 +804,9 @@ static void *shellui_patch_thread(void *arg) {
             continue;
         }
         if (strncmp(appinfo.title_id, "NPXS40087", sizeof(appinfo.title_id)) == 0) {
-            retry_until_patched = !patch_new_shellui(new_pid, &patched_pid);
+            if (new_pid == patched_pid)
+                progress.pid = PID_NOT_FOUND;
+            retry_until_patched = !patch_new_shellui(new_pid, &patched_pid, &progress);
             retry_checks = 0;
         } else if (appinfo.title_id[0] == '\0') {
             retry_checks = SHELLUI_EVENT_RETRY_CHECKS;

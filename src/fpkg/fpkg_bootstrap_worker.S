@@ -39,7 +39,7 @@ fpkg_msgbuf_blob_start:
     adr x8, .Lworker_config
     ldr w10, [x8]
     add x10, x20, x10
-    mov x11, x20
+    and x11, x20, #~63
 .Linvalidate_request:
     dc ivac, x11
     add x11, x11, #64

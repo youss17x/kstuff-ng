@@ -64,8 +64,6 @@ UELF_ARCH  ?= -march=znver2 -mtune=znver2
 LDLIBS := -lkernel \
           -lSceSystemService \
           -lSceUserService \
-          -lSceAppInstUtil \
-          -lSceFsInternalForVsh \
           -lsqlite3
 
 all: kstuff.elf

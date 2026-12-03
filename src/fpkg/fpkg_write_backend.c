@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define A53_PA_BIAS 0x87f00000ULL
 
@@ -83,44 +84,65 @@ static int write_install(void *context,
 
     /* The worker occupies a pinned, unused executable page tail. */
     result = FPKG_PATCH_REBOOT_REQUIRED;
-    /* Upload the worker through lane0 before publishing its handler through
-     * lane1. The worker source is copied when GET_BACKTRACE is invoked. */
-    if (a53_transport_write_memory_on_core(
-            A53_CORE_LANE0, profile->worker_pa, worker,
-            FPKG_WRITE_BLOB_SIZE) != 0) {
-        klog_printf("kstuff-ng: fpkg: [!] A53 worker WRITE_MEMORY lane0 failed; reboot required\n");
-        goto out;
+    const unsigned max_cycles = FPKG_BOOTSTRAP_MAX_CYCLES;
+    for (unsigned cycle = 1; cycle <= max_cycles; ++cycle) {
+        if (cycle > 1)
+            sleep(FPKG_BOOTSTRAP_RETRY_DELAY_SECONDS);
+        /* Upload through lane0 and publish the handler through lane1. Only
+         * two confirmed stock responses permit repeating these writes. */
+        if (a53_transport_write_memory_on_core(
+                A53_CORE_LANE0, profile->worker_pa, worker,
+                FPKG_WRITE_BLOB_SIZE) != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] A53 worker WRITE_MEMORY lane0 failed; reboot required\n");
+            goto out;
+        }
+        if (a53_transport_write_memory_on_core(
+                A53_CORE_LANE1, profile->backtrace_pointer_pa,
+                &profile->worker_va, sizeof(profile->worker_va)) != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] A53 GET_BACKTRACE WRITE_MEMORY lane1 failed; reboot required\n");
+            goto out;
+        }
+        struct fpkg_bootstrap_worker_result reply = {0};
+        enum a53_core_lane executed_lane = A53_CORE_LANE1;
+        const int invoke_result = a53_transport_write_worker_invoke(
+            &plan, sizeof(plan), &reply, &executed_lane);
+        if (invoke_result == 1) {
+            if (cycle < max_cycles) {
+                klog_printf("kstuff-ng: fpkg: GET_BACKTRACE stock on both lanes; retrying worker and hook in 2 s (cycle %u/%u)\n",
+                            cycle + 1, max_cycles);
+                continue;
+            }
+            klog_printf("kstuff-ng: fpkg: [!] GET_BACKTRACE stock on both lanes after %u cycles; reboot required\n",
+                        max_cycles);
+            goto out;
+        }
+        if (invoke_result != 0 || reply.nonce != plan.nonce ||
+            reply.marker != FPKG_WRITE_MARKER) {
+            klog_printf("kstuff-ng: fpkg: [!] GET_BACKTRACE worker unconfirmed: "
+                        "transport=%d marker=0x%08x nonce_match=%u "
+                        "status=%u record=%u verified=%u "
+                        "publications=%u; reboot required\n",
+                        invoke_result, reply.marker,
+                        (unsigned)(reply.nonce == plan.nonce), reply.status,
+                        reply.index, reply.verified, reply.publications);
+            goto out;
+        }
+        const struct fpkg_bootstrap_result outcome =
+            fpkg_bootstrap_result_from_worker(&reply);
+        if (!fpkg_bootstrap_result_valid(&outcome, count,
+                                         FPKG_BOOTSTRAP_WRITE_TABLE)) {
+            klog_printf("kstuff-ng: fpkg: [!] A53 worker stopped: status=%u record=%u publications=%u\n",
+                        reply.status, reply.index, reply.publications);
+            goto out;
+        }
+        const unsigned attempt = (cycle - 1U) * 2U +
+            (executed_lane == A53_CORE_LANE1 ? 1U : 2U);
+        if (attempt > 1U)
+            klog_printf("kstuff-ng: fpkg: GET_BACKTRACE worker confirmed on attempt %u (cycle %u/%u, lane%d)\n",
+                        attempt, cycle, max_cycles, executed_lane);
+        result = FPKG_PATCH_SUCCESS;
+        break;
     }
-    if (a53_transport_write_memory_on_core(
-            A53_CORE_LANE1, profile->backtrace_pointer_pa,
-            &profile->worker_va, sizeof(profile->worker_va)) != 0) {
-        klog_printf("kstuff-ng: fpkg: [!] A53 GET_BACKTRACE WRITE_MEMORY lane1 failed; reboot required\n");
-        goto out;
-    }
-    struct fpkg_bootstrap_worker_result reply;
-    const int invoke_result = a53_transport_write_worker_invoke(
-        &plan, sizeof(plan), &reply);
-    if (invoke_result != 0 ||
-        reply.nonce != plan.nonce ||
-        reply.marker != FPKG_WRITE_MARKER) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_BACKTRACE worker unconfirmed: "
-                    "transport=%d marker=0x%08x nonce_match=%u "
-                    "status=%u record=%u verified=%u "
-                    "publications=%u; reboot required\n",
-                    invoke_result, reply.marker,
-                    (unsigned)(reply.nonce == plan.nonce), reply.status,
-                    reply.index, reply.verified, reply.publications);
-        goto out;
-    }
-    const struct fpkg_bootstrap_result outcome =
-        fpkg_bootstrap_result_from_worker(&reply);
-    if (!fpkg_bootstrap_result_valid(&outcome, count,
-                                     FPKG_BOOTSTRAP_WRITE_TABLE)) {
-        klog_printf("kstuff-ng: fpkg: [!] A53 worker stopped: status=%u record=%u publications=%u\n",
-                    reply.status, reply.index, reply.publications);
-        goto out;
-    }
-    result = FPKG_PATCH_SUCCESS;
 out:
     free(worker);
     return result;

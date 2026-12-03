@@ -286,6 +286,7 @@ void handle_kekcall_trap(uint64_t* regs, uint32_t trap)
                                               &sysent_entry, &sysc_target);
         if(remote_error)
             goto fail_remote_syscall;
+        remote_error = EFAULT;
         if(sysc_no == SYS_sysarch && (uint32_t)tail[2] == AMD64_GET_FSBASE)
         {
             stack_frame_2[1] = MKTRAP(TRAP_KEKCALL, 4);

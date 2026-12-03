@@ -13,12 +13,11 @@ struct fpkg_bootstrap_address_range {
 enum fpkg_bootstrap_result_mode {
     FPKG_BOOTSTRAP_WRITE_TABLE,
     FPKG_BOOTSTRAP_MSGBUF_TABLE,
-    FPKG_BOOTSTRAP_MSGBUF_CODE,
 };
 
 struct fpkg_bootstrap_result {
     uint32_t status, index, verified;
-    uint32_t restored, hook_live, publications;
+    uint32_t restored, publications;
 };
 
 struct fpkg_bootstrap_deci_plan {

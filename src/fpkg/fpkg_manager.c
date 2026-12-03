@@ -5,6 +5,7 @@
 #include "fpkg_patch.h"
 #include "fpkg_msgbuf_backend.h"
 #include "fpkg_write_backend.h"
+#include "libkernel_getpid.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -110,17 +111,14 @@ static int resolve_fpkg_kekcall_target(void)
 {
     if(!fpkg_kekcall_target)
     {
-        uintptr_t getpid_symbol = (uintptr_t)(void *)&getpid;
-
         /* getpid is an eager GLOB_DAT import and was already used by the A53
          * transport.  Reading its resolved address avoids _dynlib_dlsym,
          * whose copyin may sleep while the payload runs under the caller's
          * non-sleeping lock.  Do not inspect the stub bytes: libkernel text
          * is execute-only and a data read raises SYSTEM_XO_VIOLATION. */
-        if(getpid_symbol < 0x10000
-        || getpid_symbol >= 0x0000800000000000ULL - 7)
+        fpkg_kekcall_target = libkernel_getpid_trampoline();
+        if(!fpkg_kekcall_target)
             return -1;
-        fpkg_kekcall_target = (void *)(getpid_symbol + 7);
     }
     return 0;
 }
@@ -661,11 +659,8 @@ static int install_patch(void)
     }
     if(g_fpkg_reboot_required)
         return FPKG_PATCH_REBOOT_REQUIRED;
-    int result = firmware < 0x11600000U
-               ? install_sdbgp(firmware) : install_msgbuf(firmware);
-    if(result == FPKG_PATCH_REBOOT_REQUIRED)
-        g_fpkg_reboot_required = 1;
-    return result;
+    return firmware < 0x11600000U
+           ? install_sdbgp(firmware) : install_msgbuf(firmware);
 }
 
 static int run_install_locked(void)
@@ -676,9 +671,14 @@ static int run_install_locked(void)
     a53_transport_shutdown();
     result = install_patch();
     a53_transport_shutdown();
+    /* A transport may report an uncertain A53 state while returning a
+     * generic failure. Never schedule another install after that. */
+    if(result != FPKG_PATCH_SUCCESS && fpkg_has_critical_notification())
+        result = FPKG_PATCH_REBOOT_REQUIRED;
     g_patch_installed = result == 0;
     if(result == FPKG_PATCH_REBOOT_REQUIRED)
     {
+        g_fpkg_reboot_required = 1;
         if(!fpkg_has_critical_notification())
             fpkg_notify_critical("[!] CRITICAL FPKG install error: A53 state may be modified; reboot is required before another attempt");
     }
@@ -724,8 +724,7 @@ static int restore_fpkg_ready(kernel_event_flag_t event_flag, int reuse_verified
     {
         if((kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
             klog_printf("kstuff-ng: fpkg: Installing FPKG patch. Please wait...\n");
-        else
-            notify("Installing FPKG patch. Please wait...");
+        notify("Installing FPKG patch. Please wait...");
         result = run_install_locked();
     }
     if(g_patch_installed
@@ -747,15 +746,16 @@ static int restore_fpkg_ready(kernel_event_flag_t event_flag, int reuse_verified
     {
         if(!g_patch_installed)
             notify("FPKG patch installation failed. FPKG is disabled.");
-        else if((kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
-            klog_printf("kstuff-ng: fpkg: FPKG patch installed successfully.\n");
         else
+        {
+            if((kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
+                klog_printf("kstuff-ng: fpkg: FPKG patch installed successfully.\n");
             notify("FPKG patch installed successfully.");
+        }
     }
     pthread_mutex_unlock(&g_fpkg_mutex);
     /* A transition to sleep closes readiness; revalidate on the next stable
-     * WORKING edge.
-     * Unconfirmed writes still latch g_fpkg_reboot_required in install_patch. */
+     * WORKING edge. Unconfirmed writes latch reboot in run_install_locked. */
     if(state_changed)
         return 1;
     if(ready_publish_failed)
@@ -770,8 +770,7 @@ int fpkg_manager_install_initial(void)
     pthread_mutex_lock(&g_fpkg_mutex);
     if((kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
         klog_printf("kstuff-ng: fpkg: Installing FPKG patch. Please wait...\n");
-    else
-        notify("Installing FPKG patch. Please wait...");
+    notify("Installing FPKG patch. Please wait...");
     result = run_install_locked();
     pthread_mutex_unlock(&g_fpkg_mutex);
     return result;
@@ -817,10 +816,12 @@ static int fpkg_manager_publish_initial_state(void)
                                            : FPKG_PATCH_REUSE_NONE;
     if(!installed)
         notify("%s", disabled_message);
-    else if((kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
-        klog_printf("kstuff-ng: fpkg: FPKG patch installed successfully.\n");
     else
+    {
+        if((kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
+            klog_printf("kstuff-ng: fpkg: FPKG patch installed successfully.\n");
         notify("FPKG patch installed successfully.");
+    }
     pthread_mutex_unlock(&g_fpkg_mutex);
     return installed ? 0 : -1;
 }

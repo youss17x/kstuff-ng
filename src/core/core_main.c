@@ -13,6 +13,7 @@
 #include <string.h>
 #include "r0gdb.h"
 #include "offsets.h"
+#include "libkernel_getpid.h"
 #include "dbg.h"
 #include "structs.h"
 #include "shared_area.h"
@@ -824,13 +825,6 @@ extern int (*kstuff_dynlib_handle)(int pid, const char* name,
                                    uint32_t* handle);
 extern kstuff_shellcore_imports_fn kstuff_shellcore_imports;
 
-static const unsigned char shellcore_getpid_stub[] = {
-    0x48, 0xc7, 0xc0, 0x14, 0x00, 0x00, 0x00, /* mov eax, SYS_getpid */
-    0x49, 0x89, 0xca,                         /* mov r10, rcx */
-    0x0f, 0x05,                               /* syscall */
-    0x72, 0x01, 0xc3                          /* jc error; ret */
-};
-
 static int find_shellcore_blob_entry(const unsigned char* blob,
                                      size_t blob_size, uint64_t marker,
                                      size_t* entry_offset)
@@ -885,20 +879,18 @@ static int resolve_shellcore_syscall_trampoline(
                            / sizeof(libkernel_handles[0]); i++)
     {
         uint64_t address = kstuff_dynlib_resolve(
-            pid, libkernel_handles[i], "HoLVWNanBBc"); /* getpid */
-        if(address < 0x10000
-        || address >= 0x0000800000000000ull
-                      - sizeof(shellcore_getpid_stub))
+            pid, libkernel_handles[i], LIBKERNEL_GETPID_NID);
+        uintptr_t trampoline = libkernel_getpid_trampoline_address(address);
+        if(!trampoline)
             continue;
-        unsigned char code[sizeof(shellcore_getpid_stub)];
+        unsigned char code[sizeof(libkernel_getpid_stub)];
         if(phys_copyout(code, address, sizeof(code), dmap, cr3)
         && (lock_shellcore_range(pid, address, sizeof(code), locked)
             || phys_copyout(code, address, sizeof(code), dmap, cr3)))
             continue;
-        if(shellcore_bytes_equal(code, shellcore_getpid_stub,
-                                 sizeof(code)))
+        if(libkernel_getpid_stub_matches(code))
         {
-            *target = address + 7;
+            *target = trampoline;
             return 0;
         }
     }
@@ -1464,53 +1456,60 @@ enum kit_type kit = get_kit_type();
     return patches;
 }
 
+/* In kit ShellCore text, find `mov r8d, 0x8094000b` near a preceding
+ * `call rel32`, then locate its `test eax, eax` followed by a short or
+ * near `je`. Replace only the test's two bytes (85 C0) with `xor eax, eax`
+ * (31 C0): this sets eax to zero and makes the following je take its
+ * zero-result branch. The scan is bounded to the text segment; the target
+ * page is locked before the physical write. No match leaves code untouched. */
 static int scan_and_patch_sbl_deact_expired2(
-    int pid, uint64_t shellcore_base, uint64_t dmap, uint64_t cr3)
+    int pid, uint64_t shellcore_base, uint64_t text_end,
+    uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked)
 {
-	uint64_t fwver = r0gdb_get_fw_version() >> 16;
-    const size_t CHUNK = 64 * 1024, OVERLAP = 128;
-    unsigned char* buf = mmap(0, CHUNK + OVERLAP, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    const size_t CHUNK = 64 * 1024, CALL_LOOKBACK = 96;
+    if(text_end <= shellcore_base)
+        return -1;
+    size_t scan_size = text_end - shellcore_base;
+    if(scan_size > 32 * 1024 * 1024)
+        scan_size = 32 * 1024 * 1024;
+    unsigned char* buf = mmap(0, CHUNK,
+                              PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANON, -1, 0);
     if (buf == MAP_FAILED) return -1;
 
     uint64_t target = 0;
-    for (size_t off = 0; off < 32 * 1024 * 1024 && !target; off += CHUNK) {
-        if (phys_copyout(buf, shellcore_base + off, CHUNK + OVERLAP, dmap, cr3)) continue;
+    for (size_t off = 0; off < scan_size && !target; off += CHUNK) {
+        size_t length = scan_size - off;
+        if(length > CHUNK)
+            length = CHUNK;
+        if(phys_copyout(buf, shellcore_base + off, length, dmap, cr3))
+            continue;
 
-        for (size_t i = 0; i < CHUNK; i++) {
+        for (size_t i = 0; i + 5 < length; i++) {
 
             if (buf[i] != 0x41 || buf[i+1] != 0xB8 || buf[i+2] != 0x0B ||
                 buf[i+3] != 0x00 || buf[i+4] != 0x94 || buf[i+5] != 0x80)
                 continue;
 
-            for (size_t j = (i > 96 ? i - 96 : 0); j < i; j++) {
+            for (size_t j = (i > CALL_LOOKBACK ? i - CALL_LOOKBACK : 0);
+                 j < i; j++) {
                 if (buf[j] != 0xE8) continue;
-
-                if (fwver < 0x1300) {
-
-                    if (buf[j+5] == 0x85 && buf[j+6] == 0xC0 &&
-                        (buf[j+7] == 0x74 || (buf[j+7] == 0x0F && buf[j+8] == 0x84)))
-                    {
-                        target = shellcore_base + off + j + 5;
+                for (size_t k = 5; k < 24 && j + k + 2 < i; k++) {
+                    size_t at = j + k;
+                    if(buf[at] == 0x85 && buf[at + 1] == 0xC0 &&
+                       ((at + 4 <= i && buf[at + 2] == 0x74) ||
+                        (at + 8 <= i && buf[at + 2] == 0x0F &&
+                         buf[at + 3] == 0x84))) {
+                        target = shellcore_base + off + at;
                         break;
                     }
-                } else {
-
-                    for (size_t k = 5; k < 24 && j + k + 2 < i; k++) {
-                        if (buf[j+k] == 0x85 && buf[j+k+1] == 0xC0 &&
-                            (buf[j+k+2] == 0x74 ||
-                             (buf[j+k+2] == 0x0F && buf[j+k+3] == 0x84)))
-                        {
-                            target = shellcore_base + off + j + k;
-                            break;
-                        }
-                    }
-                    if (target) break;
                 }
+                if(target) break;
             }
             if (target) break;
         }
     }
-    munmap(buf, CHUNK + OVERLAP);
+    munmap(buf, CHUNK);
     if (!target) return 0;
 
     uint8_t cur[2];
@@ -1519,7 +1518,10 @@ static int scan_and_patch_sbl_deact_expired2(
     if (cur[0] != 0x85 || cur[1] != 0xC0) return 0;
 
     const uint8_t patch[2] = { 0x31, 0xC0 };
-    return phys_copyin(target, patch, 2, dmap, cr3) ? -1 : 0;
+    if(lock_shellcore_range(pid, target, sizeof(patch), locked) ||
+       phys_copyin(target, patch, sizeof(patch), dmap, cr3))
+        return -1;
+    return 0;
 }
 
 static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patches, uint64_t eh_frame_offset)
@@ -1556,8 +1558,10 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
 
     struct shellcore_locked_pages locked = {0};
 
-    if(get_kit_type() != KIT_RETAIL)
-        scan_and_patch_sbl_deact_expired2(pid, shellcore_base, dmap, cr3);
+    if(get_kit_type() != KIT_RETAIL &&
+       scan_and_patch_sbl_deact_expired2(pid, shellcore_base, text_end,
+                                         dmap, cr3, &locked))
+        return shellcore_fpkg_fail("kit ShellCore patch failed");
 
     for(size_t i = 0; i < n_patches; i++)
     {
@@ -1614,14 +1618,12 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         return 1;
     }
     klog_printf("kstuff-ng: r0gdb_init ok, kekcall check\n");
-    uintptr_t getpid_symbol = (uintptr_t)(void *)&getpid;
-    if(getpid_symbol < 0x10000 ||
-       getpid_symbol >= 0x0000800000000000ULL - 7)
+    p_kekcall = libkernel_getpid_trampoline();
+    if(!p_kekcall)
     {
         klog_printf("kstuff-ng: invalid getpid syscall trampoline\n");
         return 1;
     }
-    p_kekcall = (void *)(getpid_symbol + 7);
     sdk_dynlib_init();
     klog_printf("kstuff-ng: libkernel kekcall gate=%p\n", p_kekcall);
     if(!kekcall(0, 0, 0, 0, 0, 0, 0xffffffff00000027))
@@ -2076,7 +2078,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
                                "Retail";
 
     char msg[128];
-    snprintf(msg, sizeof(msg), "Welcome To Kstuff NG 1.02\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, ArkSama and Fuuko",
+    snprintf(msg, sizeof(msg), "Welcome To Kstuff NG 1.03\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, ArkSama and Fuuko",
              (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
     notify(msg);
     return 0;

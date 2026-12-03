@@ -1,10 +1,15 @@
 #include "utils.h"
-#include "types.h"
 
 #include <stdarg.h>
-#include <string.h>
-#include <strings.h>
+#include <stddef.h>
 #include <stdio.h>
+
+typedef struct {
+    char unused[45];
+    char message[3075];
+} notify_request_t;
+
+int sceKernelSendNotificationRequest(int, notify_request_t*, size_t, int);
 
 void notify(const char* fmt, ...) {
     notify_request_t req = {};
@@ -20,11 +25,4 @@ void notify(const char* fmt, ...) {
     printf("\n");
     va_end(args2);
     fflush(stdout);
-}
-
-int is_appmeta_file(const char* name) {
-    if (!strcasecmp(name, "param.json") || !strcasecmp(name, "param.sfo")) return 1;
-    const char* ext = strrchr(name, '.');
-    if (!ext) return 0;
-    return !strcasecmp(ext, ".png") || !strcasecmp(ext, ".dds") || !strcasecmp(ext, ".at9");
 }

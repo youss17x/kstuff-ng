@@ -273,36 +273,38 @@ static int enter_fpkg_scope(uint64_t td, uint64_t kind)
     for(size_t i = 0; i < SHARED_FPKG_SCOPE_SLOTS; i++)
     {
         struct kstuff_fpkg_scope* slot = &shared_area.fpkg_scopes[i];
-        uint64_t owner = __atomic_load_n(&slot->td, __ATOMIC_ACQUIRE);
-        if(owner == td)
+        if(__atomic_load_n(&slot->td, __ATOMIC_ACQUIRE) != td)
+            continue;
+        uint64_t old = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
+        for(;;)
         {
-            uint64_t old = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
-            for(;;)
-            {
-                if((old & FPKG_SCOPE_KIND_MASK) != kind)
-                    return EBUSY;
-                uint64_t depth = old >> FPKG_SCOPE_DEPTH_SHIFT;
-                if(!depth || depth == UINT32_MAX)
-                    return EBUSY;
-                uint64_t next = old + (1ull << FPKG_SCOPE_DEPTH_SHIFT);
-                if(__atomic_compare_exchange_n(&slot->state, &old, next, 0,
-                                               __ATOMIC_ACQ_REL,
-                                               __ATOMIC_ACQUIRE))
-                    return 0;
-            }
+            if((old & FPKG_SCOPE_KIND_MASK) != kind)
+                return EBUSY;
+            uint64_t depth = old >> FPKG_SCOPE_DEPTH_SHIFT;
+            if(!depth || depth == UINT32_MAX)
+                return EBUSY;
+            uint64_t next = old + (1ull << FPKG_SCOPE_DEPTH_SHIFT);
+            if(__atomic_compare_exchange_n(&slot->state, &old, next, 0,
+                                           __ATOMIC_ACQ_REL,
+                                           __ATOMIC_ACQUIRE))
+                return 0;
         }
-        if(!owner)
-        {
-            uint64_t expected = 0;
-            if(!__atomic_compare_exchange_n(&slot->td, &expected, td, 0,
-                                            __ATOMIC_ACQ_REL,
-                                            __ATOMIC_ACQUIRE))
-                continue;
-            __atomic_store_n(&slot->state,
-                             (1ull << FPKG_SCOPE_DEPTH_SHIFT) | kind,
-                             __ATOMIC_RELEASE);
-            return 0;
-        }
+    }
+
+    for(size_t i = 0; i < SHARED_FPKG_SCOPE_SLOTS; i++)
+    {
+        struct kstuff_fpkg_scope* slot = &shared_area.fpkg_scopes[i];
+        if(__atomic_load_n(&slot->td, __ATOMIC_ACQUIRE) != 0)
+            continue;
+        uint64_t expected = 0;
+        if(!__atomic_compare_exchange_n(&slot->td, &expected, td, 0,
+                                        __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+            continue;
+        __atomic_store_n(&slot->state,
+                         (1ull << FPKG_SCOPE_DEPTH_SHIFT) | kind,
+                         __ATOMIC_RELEASE);
+        return 0;
     }
     return EBUSY;
 }
@@ -445,33 +447,34 @@ static int arm_current_fpkg_plaintext_latch(uint64_t* armed_td)
     {
         struct kstuff_fpkg_plaintext_latch* latch =
             &shared_area.fpkg_plaintext_latches[i];
-        uint64_t owner = __atomic_load_n(&latch->td,
-                                         __ATOMIC_ACQUIRE);
-        if(owner == td)
+        if(__atomic_load_n(&latch->td, __ATOMIC_ACQUIRE) != td)
+            continue;
+        uint64_t expected = 0;
+        if(!__atomic_compare_exchange_n(
+               &latch->state, &expected, FPKG_PFS_SESSION_ARMED, 0,
+               __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 0;
+        if(armed_td)
+            *armed_td = td;
+        return 1;
+    }
+    for(size_t i = 0; i < SHARED_FPKG_PLAINTEXT_LATCH_SLOTS; i++)
+    {
+        struct kstuff_fpkg_plaintext_latch* latch =
+            &shared_area.fpkg_plaintext_latches[i];
+        if(__atomic_load_n(&latch->td, __ATOMIC_ACQUIRE) != 0)
+            continue;
+        uint64_t expected = 0;
+        if(__atomic_compare_exchange_n(&latch->td,
+                                       &expected, td, 0,
+                                       __ATOMIC_ACQ_REL,
+                                       __ATOMIC_ACQUIRE))
         {
-            uint64_t expected = 0;
-            if(!__atomic_compare_exchange_n(
-                   &latch->state, &expected, FPKG_PFS_SESSION_ARMED, 0,
-                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                return 0;
+            __atomic_store_n(&latch->state, FPKG_PFS_SESSION_ARMED,
+                             __ATOMIC_RELEASE);
             if(armed_td)
                 *armed_td = td;
             return 1;
-        }
-        if(!owner)
-        {
-            uint64_t expected = 0;
-            if(__atomic_compare_exchange_n(&latch->td,
-                                           &expected, td, 0,
-                                           __ATOMIC_ACQ_REL,
-                                           __ATOMIC_ACQUIRE))
-            {
-                __atomic_store_n(&latch->state, FPKG_PFS_SESSION_ARMED,
-                                 __ATOMIC_RELEASE);
-                if(armed_td)
-                    *armed_td = td;
-                return 1;
-            }
         }
     }
     return 0;
