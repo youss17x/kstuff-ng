@@ -19,6 +19,7 @@ int sud_query_thread(uint64_t td);
 void sud_clear_thread(uint64_t td);
 void sud_clear_proc(uint64_t td);
 int try_dispatch_syscall_user_hint(uint64_t* regs, const struct sud_syscall_hint* hint);
+int try_handle_sud_reject_trap(uint64_t* regs, uint64_t rip);
 static inline int try_dispatch_syscall_user(uint64_t* regs)
 {
     return try_dispatch_syscall_user_hint(regs, (const struct sud_syscall_hint*)0);

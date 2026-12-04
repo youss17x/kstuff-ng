@@ -299,6 +299,8 @@ static inline int is_fself_trap_rip(uint64_t rip)
 
 static inline int handle_kernel_trap_fast(uint64_t* regs, uint64_t rip)
 {
+    if(try_handle_sud_reject_trap(regs, rip))
+        return 1;
     if(rip == (uint64_t)sceSblServiceMailbox)
         return try_handle_mailbox_trap(regs);
     if(is_fpkg_trap_rip(rip))
