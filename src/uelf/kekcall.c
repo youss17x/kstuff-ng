@@ -9,6 +9,7 @@
 #include "utils.h"
 #include "log.h"
 #include "fpkg.h"
+#include "sud.h"
 
 extern char syscall_after[];
 extern char doreti_iret[];
@@ -125,6 +126,7 @@ int handle_kekcall(uint64_t* regs, uint64_t* args, uint32_t nr)
         regs[RSI] = args[RDI];
         regs[RDX] = 48;
         regs[RIP] = (uint64_t)copyout;
+        return KEKCALL_ASYNC;
     }
     else if(nr == 2)
     {
@@ -137,6 +139,7 @@ int handle_kekcall(uint64_t* regs, uint64_t* args, uint32_t nr)
         regs[RSI] = regs[RSP] + 48;
         regs[RDX] = 48;
         regs[RIP] = (uint64_t)copyin;
+        return KEKCALL_ASYNC;
     }
     else if(nr == 3)
     {
@@ -155,6 +158,7 @@ int handle_kekcall(uint64_t* regs, uint64_t* args, uint32_t nr)
         regs[RSI] = regs[RSP] + 64;
         regs[RDX] = 48;
         regs[RIP] = (uint64_t)copyin;
+        return KEKCALL_ASYNC;
     }
     else if(nr == 6)
     {
@@ -179,6 +183,23 @@ int handle_kekcall(uint64_t* regs, uint64_t* args, uint32_t nr)
                                                 &result);
         if(!err)
             args[RAX] = result;
+        return err;
+    }
+    else if(nr == KSTUFF_KEKCALL_SET_SUD)
+    {
+        if(args[RDI] == KSTUFF_SUD_MODE_QUERY)
+        {
+            int active = 0;
+            int err = sud_query_thread(regs[RDI], &active);
+            if(err)
+                return err;
+            args[RAX] = (uint64_t)active;
+            return 0;
+        }
+        int err = sud_set_dispatch(regs[RDI], args[RDI], args[RSI],
+                                   args[RDX], args[R8], args[R9]);
+        if(!err)
+            args[RAX] = 0;
         return err;
     }
     else if(nr == 0xffffffff)
@@ -346,5 +367,9 @@ fail_remote_syscall:
                 regs[RAX] = EFAULT;
         }
         regs[RIP] = tail[8];
+    }
+    else if(trap == 5)
+    {
+        sud_handle_copyout_trap(regs);
     }
 }

@@ -1838,6 +1838,8 @@ if (fwver < 0x1400) {
     copyin_chunks_or_die(comparison_table, comparison_table_data, 65536, 0x1000);
     LOAD_LOG("kstuff-ng: DIAG H5 comparison_table copyin ok\n"); diag_settle(120000);
     munmap(comparison_table_data, 65536);
+    _Static_assert(SHARED_AREA_SIZE <= 32768,
+                   "shared_area_kernel must fit in comparison_table alignment slack");
     uint64_t shared_area_kernel;
     if(comparison_table - comparison_table_base > SHARED_AREA_SIZE)
         shared_area_kernel = comparison_table - SHARED_AREA_SIZE;
@@ -2108,14 +2110,17 @@ if (fwver < 0x1400) {
         : (int)(sizeof(extra_syscalls_to_hook_for_shellcore_tf) / sizeof(extra_syscalls_to_hook_for_shellcore_tf[0]));
 
     int ps4_sv_table_size = ((int)kread8(offsets.sysentvec_ps4)) * sizeof(struct sysent);
-    int ps5_sv_table_size = ((int)kread8(offsets.sysentvec)) * sizeof(struct sysent);
+    int ps5_sv_count = (int)kread8(offsets.sysentvec);
+    int ps5_sv_table_size = ps5_sv_count * sizeof(struct sysent);
         
     // avoid writing to sysents directly, make copies and set those in the sysentvec
     // the uelf needs the og values anyway and this also saves us from needing a primitive to write to rodata
     char* ps4_sv_table = mmap(0, ps4_sv_table_size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
     char* ps5_sv_table = mmap(0, ps5_sv_table_size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
     char* shellcore_ps5_sv_table = mmap(0, ps5_sv_table_size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
-    if (ps4_sv_table == MAP_FAILED || ps5_sv_table == MAP_FAILED || shellcore_ps5_sv_table == MAP_FAILED)
+    char* sud_ps5_sv_table = mmap(0, ps5_sv_table_size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+    if (ps4_sv_table == MAP_FAILED || ps5_sv_table == MAP_FAILED
+        || shellcore_ps5_sv_table == MAP_FAILED || sud_ps5_sv_table == MAP_FAILED)
         die();
 
     if(copyout(ps4_sv_table, offsets.sysents_ps4, ps4_sv_table_size) != ps4_sv_table_size ||
@@ -2134,6 +2139,24 @@ if (fwver < 0x1400) {
         *((uint64_t*)(ps5_sv_table + sizeof(struct sysent) * syscall + __builtin_offsetof(struct sysent, sy_call))) = offsets.syscall_cfi_table_jmp_int3;
     }
 
+    // Dedicated sysent table used only by processes that opt into SUD.
+    // Inherit kstuff's PS5 hooks, and hook [0..0x1ff] where Windows NT syscall
+    // numbers overlap with FreeBSD/PS5 syscalls (entry 0 also catches >= sv_size
+    // such as win32u 0x1000+), leaving PS5-private syscalls >= 0x200 unhooked.
+    enum { SUD_SYSCALL_LIMIT = 0x200 };
+    memcpy(sud_ps5_sv_table, ps5_sv_table, ps5_sv_table_size);
+    for (int i = 0; i < ps5_sv_count && i < SUD_SYSCALL_LIMIT; i++)
+    {
+        uint64_t *sy_call = (uint64_t*)(sud_ps5_sv_table + sizeof(struct sysent) * i + __builtin_offsetof(struct sysent, sy_call));
+        uint32_t *sy_thrcnt = (uint32_t*)(sud_ps5_sv_table + sizeof(struct sysent) * i + __builtin_offsetof(struct sysent, sy_thrcnt));
+        if (*sy_call)
+        {
+            *sy_call = offsets.syscall_cfi_table_jmp_int3;
+            if ((*sy_thrcnt & SY_THR_ABSENT) != 0)
+                *sy_thrcnt = SY_THR_STATIC;
+        }
+    }
+
     memcpy(shellcore_ps5_sv_table, ps5_sv_table, ps5_sv_table_size);
     for (int i = 0; i < num_extra_syscalls_to_hook_for_shellcore; i++)
     {
@@ -2147,6 +2170,9 @@ if (fwver < 0x1400) {
     uint64_t fake_ps4_sv_table = (uint64_t)kmalloc(ps4_sv_table_size);
     uint64_t fake_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
     uint64_t fake_shellcore_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
+    uint64_t fake_sud_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
+    if (!fake_sud_ps5_sv_table)
+        die();
 
     // this locks up if copied in 1 go
     copyin_chunks_or_die(fake_ps4_sv_table, ps4_sv_table,
@@ -2155,10 +2181,13 @@ if (fwver < 0x1400) {
                          ps5_sv_table_size, 0x1000);
     copyin_chunks_or_die(fake_shellcore_ps5_sv_table, shellcore_ps5_sv_table,
                          ps5_sv_table_size, 0x1000);
+    copyin_chunks_or_die(fake_sud_ps5_sv_table, sud_ps5_sv_table,
+                         ps5_sv_table_size, 0x1000);
 
     munmap(ps4_sv_table, ps4_sv_table_size);
     munmap(ps5_sv_table, ps5_sv_table_size);
     munmap(shellcore_ps5_sv_table, ps5_sv_table_size);
+    munmap(sud_ps5_sv_table, ps5_sv_table_size);
 
     LOAD_LOG("kstuff-ng: DIAG H11 fake sysent tables in kernel; swapping sysentvec (hooks go live)\n"); diag_settle(120000);
     if(copyin(offsets.sysentvec_ps4 + sv_table, &fake_ps4_sv_table, 8) != 8 ||
@@ -2170,17 +2199,31 @@ if (fwver < 0x1400) {
     LOAD_LOG("kstuff-ng: DIAG H13 hooked getppid returned %d\n", hooked_ppid); diag_settle(120000);
 
     char* fake_shellcore_sysentvec = mmap(0, 0x500, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0); // not actual size
-    if (fake_shellcore_sysentvec == MAP_FAILED)
+    char* fake_sud_sysentvec = mmap(0, 0x500, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+    if (fake_shellcore_sysentvec == MAP_FAILED || fake_sud_sysentvec == MAP_FAILED)
         die();
 
     if(copyout(fake_shellcore_sysentvec, offsets.sysentvec, 0x500) != 0x500)
         die();
+    memcpy(fake_sud_sysentvec, fake_shellcore_sysentvec, 0x500);
     *((uint64_t*)(fake_shellcore_sysentvec + sv_table)) = fake_shellcore_ps5_sv_table;
+    *((uint64_t*)(fake_sud_sysentvec + sv_table)) = fake_sud_ps5_sv_table;
 
     uint64_t fake_sysentvec_for_shellcore = (uint64_t)kmalloc(0x500);
+    uint64_t fake_sysentvec_for_sud = (uint64_t)kmalloc(0x500);
+    if (!fake_sysentvec_for_sud)
+        die();
     if(copyin(fake_sysentvec_for_shellcore, fake_shellcore_sysentvec, 0x500) != 0x500)
         die();
+    if(copyin(fake_sysentvec_for_sud, fake_sud_sysentvec, 0x500) != 0x500)
+        die();
+
+    uint64_t sud_sv_slot = (uint64_t)&((struct shared_area_layout*)shared_area_kernel)->sud_sysentvec;
+    if (copyin(sud_sv_slot, &fake_sysentvec_for_sud,
+               sizeof(fake_sysentvec_for_sud)) != sizeof(fake_sysentvec_for_sud))
+        die();
     munmap(fake_shellcore_sysentvec, 0x500);
+    munmap(fake_sud_sysentvec, 0x500);
 
     int shellcore_pid = find_proc("SceShellCore");
     if (shellcore_pid <= 0)

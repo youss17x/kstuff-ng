@@ -16,6 +16,7 @@
 #include "npdrm.h"
 #include "shared_area.h"
 #include "fpkg_resume_worker.h"
+#include "sud.h"
 
 int have_error_code;
 int intno;
@@ -157,27 +158,26 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
 #ifdef FREEBSD
 #define IS_PS4(which) 0
 #else
-    #define IS_PS4(which) (sysent == (uint64_t)&sysents_ps4[SYS_##which])
-    if(IS_FPKG(ioctl) || IS_PS4(ioctl))
-    {
-        METRIC_INC(syscall_ioctl_dispatches);
-        handle_ioctl_syscall(regs);
-        RETURN_HANDLE_SYSCALL();
-    }
+#define IS_PS4(which) (sysent == (uint64_t)&sysents_ps4[SYS_##which])
 #endif
 #define IS(which) (IS_FPKG(which) || IS_PS4(which))
     if(allow_kekcall && IS_FPKG(getppid))
     {
-        METRIC_INC(syscall_kekcall_dispatches);
         _Static_assert(RAX == 6, "kekcall argument prefix must end at RAX");
         uint64_t args[RAX + 1];
         uint64_t frame;
         if(kpeek64_checked(regs[RDI] + td_frame, &frame)
         || copy_from_kernel(args, frame, sizeof(args)))
             RETURN_HANDLE_SYSCALL();
-        if(try_schedule_fpkg_resume_worker(regs, args, args[RAX] >> 32))
+        uint32_t nr = args[RAX] >> 32;
+        if(nr != KSTUFF_KEKCALL_SET_SUD && try_dispatch_syscall_user(regs))
             RETURN_HANDLE_SYSCALL();
-        int err = handle_kekcall(regs, args, args[RAX]>>32);
+        METRIC_INC(syscall_kekcall_dispatches);
+        if(try_schedule_fpkg_resume_worker(regs, args, nr))
+            RETURN_HANDLE_SYSCALL();
+        int err = handle_kekcall(regs, args, nr);
+        if(err == KEKCALL_ASYNC)
+            RETURN_HANDLE_SYSCALL();
         if(err != ENOSYS)
         {
             if(!err && copy_u64_to_kernel(regs[RDI] + td_retval, args[RAX]))
@@ -185,11 +185,25 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
             regs[RAX] = err;
             regs[RSP] += sizeof(uint64_t);
             regs[RIP] = (uint64_t)syscall_after;
+            RETURN_HANDLE_SYSCALL();
         }
-
+    }
+    else if(allow_kekcall && try_dispatch_syscall_user(regs))
+        RETURN_HANDLE_SYSCALL();
+    /* A failed execve keeps the old image and its SUD registration.  A
+     * successful exec selects a fresh sysentvec; sud.c checks that pointer
+     * before using or recycling an old thread slot. */
+    if(IS(exit))
+        sud_clear_proc(regs[RDI]);
+    else if(IS(thr_exit))
+        sud_clear_thread(regs[RDI]);
+#ifndef FREEBSD
+    if(IS_FPKG(ioctl) || IS_PS4(ioctl))
+    {
+        METRIC_INC(syscall_ioctl_dispatches);
+        handle_ioctl_syscall(regs);
         RETURN_HANDLE_SYSCALL();
     }
-#ifndef FREEBSD
     if(uelf_is_no_tf())
     {
         if(IS(mprotect))
@@ -541,18 +555,22 @@ void handle(uint64_t* regs)
         uint32_t sysno = (uint32_t)kpeek64(frame + iret_rax);
         // Indirect syscall(N, ...) / __syscall(N, ...) keep tf_rax == 0 or 198
         // while cpu_fetch_syscall_args dispatches sv_table[tf_rdi].sy_call.
-        if(sysno == 0 || sysno == 198)
+        if(sysno == SYS_syscall || sysno == SYS___syscall)
             sysno = (uint32_t)kpeek64(frame + iret_rdi);
-        uint64_t proc = kpeek64(regs[RDI]+td_proc);
+        uint64_t proc = kpeek64(regs[RDI] + td_proc);
         uint64_t proc_sysent = kpeek64(proc + (uint64_t)p_sysent);
         int is_ps4 = (proc_sysent == (uint64_t)sysentvec_ps4);
         uint32_t sv_size = 0;
         if(copy_u32_from_kernel(&sv_size, proc_sysent + __builtin_offsetof(struct sysentvec, sv_size))
         || !sv_size || sysno >= sv_size)
             sysno = 0;
-        regs[RAX] = (uint64_t)(is_ps4 ? sysents_ps4 : sysents) + (uint64_t)sysno * sizeof(struct sysent);
-        regs[RIP] = kpeek64(regs[RAX] + __builtin_offsetof(struct sysent, sy_call));
+        const uint64_t stock_sysent = (uint64_t)(is_ps4 ? sysents_ps4 : sysents) + (uint64_t)sysno * sizeof(struct sysent);
+        regs[RAX] = stock_sysent;
+        regs[RIP] = kpeek64(stock_sysent + __builtin_offsetof(struct sysent, sy_call));
+        const uint64_t stock_call = regs[RIP];
         handle_syscall(regs, 1);
+        if(!is_ps4 && regs[RIP] == stock_call)
+            (void)sud_return_enosys_if_absent(regs, proc_sysent, stock_sysent);
     }
     else if(intno == 3 || initial_from_user || initial_from_copyio) //from userspace, or from copyin/copyout
     {

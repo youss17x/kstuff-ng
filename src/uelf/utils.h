@@ -47,6 +47,8 @@ int copy_to_user_va(uint64_t uva, const void* src, uint64_t sz);
 int user_va_writable(uint64_t uva, uint64_t sz);
 int copy_from_kernel(void* dst, uint64_t src, uint64_t sz);
 int copy_to_kernel(uint64_t dst, const void* src, uint64_t sz);
+int copy_from_user_checked(void* dst, uint64_t src, uint64_t sz);
+int copy_to_user_checked(uint64_t dst, const void* src, uint64_t sz);
 int copy_u16_from_kernel(uint16_t* dst, uint64_t src);
 int copy_u32_from_kernel(uint32_t* dst, uint64_t src);
 int copy_u64_from_kernel(uint64_t* dst, uint64_t src);

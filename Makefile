@@ -252,7 +252,7 @@ src/uelf/crt.o: src/uelf/crt.asm
 	$(YASM) src/uelf/crt.asm -f elf64 -o $@
 
 src/uelf/uelf: $(wildcard src/uelf/*.c) $(wildcard src/uelf/*.h) \
-               include/structs.h \
+               include/structs.h include/kstuff_sud.h \
                include/fpkg-control.h include/fpkg-resume.h \
                include/fpkg-firmware-profile.h include/fpkg-firmware-policy.h \
                src/uelf/crt.o $(BEARSSL_LIB) $(ISAL_LIB) $(BUILD_CONFIG)
