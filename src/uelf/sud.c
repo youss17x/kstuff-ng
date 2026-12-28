@@ -16,13 +16,32 @@ extern char p_sysent[];
 extern char sysentvec[];
 
 enum {
-    SUD_USER_VA_LIMIT       = 0x0000800000000000ull,
-    SUD_USER_VA_MIN         = 0x10000ull,
-    SUD_EJUSTRETURN         = -2,
-    SUD_PS5_R10_SENTINEL    = 0x515ca11ull,
-    SUD_PROC_DYNLIB_OFF     = 0x3e8,
-    SUD_RFLAGS_CLEAR_MASK   = 0x500ull, /* PSL_T (0x100) | PSL_D (0x400) */
+    SUD_USER_VA_LIMIT            = 0x0000800000000000ull,
+    SUD_USER_VA_MIN              = 0x10000ull,
+    SUD_EJUSTRETURN              = -2,
+    SUD_PS5_R10_SENTINEL         = 0x515ca11ull,
+    SUD_PROC_DYNLIB_OFF          = 0x3e8,
+    SUD_DYNLIB_SYSCALL_START_OFF = 0xf0,
+    SUD_DYNLIB_SYSCALL_END_OFF   = 0xf8,
+    SUD_RFLAGS_CLEAR_MASK        = 0x500ull, /* PSL_T (0x100) | PSL_D (0x400) */
 };
+
+/* On FW 14.00-14.42, the dynlib_allow flag moved inside p_dynlib, while the
+ * allowed syscall VA range [p_dynlib+0xf0, p_dynlib+0xf8) remained unchanged
+ * (verified on 13.60, 14.40, and 14.42).  Widen that range to [0, ~0ull)
+ * after validating it holds a plausible user VA range or is already open. */
+static inline int sud_uses_dynlib_range(uint64_t fw)
+{
+    switch(fw)
+    {
+    case 0x1400: case 0x1410:
+    case 0x1420: case 0x1422: case 0x1423:
+    case 0x1440: case 0x1442:
+        return 1;
+    default:
+        return 0;
+    }
+}
 
 /* Kernel images assign proc+0x3e8 and check this field when deciding whether
  * to accept a syscall outside the usual entry point.  The field moved twice;
@@ -51,9 +70,7 @@ static inline uint64_t sud_dynlib_allow_offset(uint64_t fw)
     case 0x1200: case 0x1202: case 0x1220: case 0x1240:
     case 0x1260: case 0x1270:
     case 0x1300: case 0x1320: case 0x1340: case 0x1342:
-    case 0x1360: case 0x1400: case 0x1410:
-    case 0x1420: case 0x1422: case 0x1423:
-    case 0x1440: case 0x1442:
+    case 0x1360:
         return 0x14c;
     default:
         return 0;
@@ -297,8 +314,9 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
     if(selector && !is_valid_user_addr(selector))
         return EINVAL;
 
-    uint64_t allow_off = sud_dynlib_allow_offset(FWVER);
-    if(!allow_off)
+    int use_range = sud_uses_dynlib_range(FWVER);
+    uint64_t allow_off = use_range ? 0 : sud_dynlib_allow_offset(FWVER);
+    if(!use_range && !allow_off)
         return EOPNOTSUPP;
 
     uint64_t proc = sud_resolve_proc(td);
@@ -323,8 +341,24 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
      * before its SUD slot is ready. */
     uint64_t cur_sv = 0;
     uint32_t native_before = 0;
-    if(kpeek64_checked(proc + (uint64_t)p_sysent, &cur_sv)
-    || copy_u32_from_kernel(&native_before, p_dynlib + allow_off))
+    uint64_t range_start_before = 0;
+    uint64_t range_end_before = 0;
+    int range_already_open = 0;
+    if(kpeek64_checked(proc + (uint64_t)p_sysent, &cur_sv))
+    {
+        err = EFAULT;
+        goto out;
+    }
+    if(use_range)
+    {
+        if(kpeek64_checked(p_dynlib + SUD_DYNLIB_SYSCALL_START_OFF, &range_start_before)
+        || kpeek64_checked(p_dynlib + SUD_DYNLIB_SYSCALL_END_OFF, &range_end_before))
+        {
+            err = EFAULT;
+            goto out;
+        }
+    }
+    else if(copy_u32_from_kernel(&native_before, p_dynlib + allow_off))
     {
         err = EFAULT;
         goto out;
@@ -334,7 +368,19 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         err = EPERM;
         goto out;
     }
-    if(native_before != 0 && native_before != 1)
+    if(use_range)
+    {
+        range_already_open = (range_start_before == 0 && range_end_before == ~0ull);
+        int range_valid = (range_start_before >= 0x100000ull
+                        && range_end_before > range_start_before
+                        && range_end_before < SUD_USER_VA_LIMIT);
+        if(!range_already_open && !range_valid)
+        {
+            err = EOPNOTSUPP;
+            goto out;
+        }
+    }
+    else if(native_before != 0 && native_before != 1)
     {
         err = EOPNOTSUPP;
         goto out;
@@ -416,13 +462,38 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
          * If either write fails, restore the original state before dropping
          * the slot.  If rollback itself fails, retain the slot so the
          * process cannot have an all-hooked table without a handler. */
-        if((cur_sv != sud_sv
-            && copy_u64_to_kernel(proc + (uint64_t)p_sysent, sud_sv))
-        || copy_u32_to_kernel(p_dynlib + allow_off, 1))
+        int write_failed = 0;
+        if(cur_sv != sud_sv
+        && copy_u64_to_kernel(proc + (uint64_t)p_sysent, sud_sv))
+            write_failed = 1;
+        if(!write_failed)
+        {
+            if(use_range)
+            {
+                if(!range_already_open
+                && (copy_u64_to_kernel(p_dynlib + SUD_DYNLIB_SYSCALL_START_OFF, 0)
+                 || copy_u64_to_kernel(p_dynlib + SUD_DYNLIB_SYSCALL_END_OFF, ~0ull)))
+                    write_failed = 1;
+            }
+            else if(copy_u32_to_kernel(p_dynlib + allow_off, 1))
+                write_failed = 1;
+        }
+        if(write_failed)
         {
             int restored = !copy_u64_to_kernel(proc + (uint64_t)p_sysent, cur_sv);
-            restored &= !copy_u32_to_kernel(p_dynlib + allow_off,
-                                            native_before);
+            if(use_range)
+            {
+                if(!range_already_open)
+                {
+                    restored &= !copy_u64_to_kernel(p_dynlib + SUD_DYNLIB_SYSCALL_START_OFF,
+                                                    range_start_before);
+                    restored &= !copy_u64_to_kernel(p_dynlib + SUD_DYNLIB_SYSCALL_END_OFF,
+                                                    range_end_before);
+                }
+            }
+            else
+                restored &= !copy_u32_to_kernel(p_dynlib + allow_off,
+                                                native_before);
             if(restored)
             {
                 if(was_active)
