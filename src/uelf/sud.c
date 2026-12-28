@@ -598,11 +598,14 @@ int try_dispatch_syscall_user(uint64_t* regs)
         return 0;
 
     /* Never intercept SYS_sigreturn (417 / 0x1a1) from the kernel-mapped
-     * userland sigcode trampoline (top of user VA, outside libkernel). */
+     * userland sigcode trampoline (top of user VA, outside libkernel).
+     * On FW <= 13.60 sigcode sits below 0x800000000; on FW >= 14.00
+     * (14.23/14.40/14.42) the shared page / sigcode starts at 0x800000000
+     * (e.g. sigreturn syscall RIP = 0x800000013, just below libkernel). */
     uint64_t tf_rax = 0;
     if(!copy_u64_from_kernel(&tf_rax, frame + iret_rax)
     && (uint32_t)tf_rax == 417
-    && tf_rip >= 0x7e0000000ull && tf_rip < 0x800000000ull)
+    && tf_rip >= 0x7e0000000ull && tf_rip < 0x800010000ull)
         return 0;
 
     if(slot.selector)
