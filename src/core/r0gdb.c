@@ -204,6 +204,9 @@ static uint64_t get_thread(void)
     return 0;
 }
 
+static uint8_t og_affinity[16];
+static int have_og_affinity = 0;
+
 static int bind_to_some_cpu(int skip, int *get_rv_out, int *get_err_out,
                             uint64_t *mask_lo_out, uint32_t *fail_mask_out,
                             int *last_err_out)
@@ -246,7 +249,14 @@ static int bind_to_some_cpu(int skip, int *get_rv_out, int *get_err_out,
         cand[bit / 8] = (uint8_t)(1u << (bit % 8));
         errno = 0;
         if(cpuset_setaffinity(3, 1, tid, sizeof(cand), (void*)cand) == 0)
+        {
+            if(!have_og_affinity)
+            {
+                memcpy(og_affinity, affinity, sizeof(og_affinity));
+                have_og_affinity = 1;
+            }
             return 0;
+        }
         last_err = errno;
         if(bit < 32)
             fail_mask |= (1u << bit);
@@ -500,14 +510,90 @@ static uint64_t rop_kfncall(uint64_t fn, const uint64_t* args)
     return regs.rax;
 }
 
+static int restore_allowed_affinity_subset(int tid, const uint8_t target[16],
+                                           uint64_t *allowed_lo_out,
+                                           int *last_err_out)
+{
+    uint8_t allowed[16] = {0};
+    int ok_count = 0;
+    int last_err = 0;
+
+    for(int bit = 0; bit < (int)(sizeof(allowed) * 8); bit++)
+    {
+        if(!(target[bit / 8] & (1u << (bit % 8))))
+            continue;
+        uint8_t cand[16] = {0};
+        cand[bit / 8] = (uint8_t)(1u << (bit % 8));
+        errno = 0;
+        if(cpuset_setaffinity(3, 1, tid, sizeof(cand), (void*)cand) == 0)
+        {
+            allowed[bit / 8] |= cand[bit / 8];
+            ok_count++;
+        }
+        else
+        {
+            last_err = errno;
+        }
+    }
+
+    if(allowed_lo_out)
+        memcpy(allowed_lo_out, allowed, sizeof(*allowed_lo_out));
+
+    if(ok_count == 0)
+    {
+        if(last_err_out)
+            *last_err_out = last_err;
+        return -1;
+    }
+
+    if(ok_count == 1)
+        return 0;
+
+    errno = 0;
+    if(cpuset_setaffinity(3, 1, tid, sizeof(allowed), (void*)allowed) == 0)
+        return 0;
+
+    if(last_err_out)
+        *last_err_out = errno;
+    return -1;
+}
+
+void r0gdb_restore_affinity(void)
+{
+    if(!have_og_affinity)
+        return;
+    int tid = gettid();
+    errno = 0;
+    if(cpuset_setaffinity(3, 1, tid, sizeof(og_affinity), (void*)og_affinity) != 0)
+    {
+        int direct_err = errno;
+        uint64_t allowed_lo = 0;
+        int fb_err = 0;
+        if(restore_allowed_affinity_subset(tid, og_affinity, &allowed_lo, &fb_err) != 0)
+        {
+            uint64_t mask_lo = 0;
+            memcpy(&mask_lo, og_affinity, sizeof(mask_lo));
+            klog_printf("kstuff-ng: r0gdb_restore_affinity failed (tid=%d mask=0x%lx err=%d allowed=0x%lx fb_err=%d)\n",
+                tid, (unsigned long)mask_lo, direct_err,
+                (unsigned long)allowed_lo, fb_err);
+            return;
+        }
+    }
+    have_og_affinity = 0;
+}
+
 void r0gdb_cleanup(void)
 {
     if (!init_run)
+    {
+        r0gdb_restore_affinity();
         return;
+    }
     // ROP mode never cleared TF from SFMASK, so there is nothing to put back.
     if(!r0gdb_rop_mode())
         r0gdb_wrmsr(0xc0000084, r0gdb_rdmsr(0xc0000084) | 0x100);
     r0gdb_restore_gates();
+    r0gdb_restore_affinity();
 }
 
 uint64_t r0gdb_rdmsr(uint32_t ecx)

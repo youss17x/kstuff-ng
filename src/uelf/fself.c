@@ -1325,9 +1325,16 @@ static int fself_p3_emulate_loadable(const uint64_t* regs, uint64_t request)
     s_context_cache.valid = 0;
     s_header_cache.valid = 0;
     // entry->ctx is one of authmgr's recycled context slots; if it now carries another id, its header is not this module's.
-    uint32_t slot_id;
+    // Falling through here could hand back the authinfo of whichever module recycled the slot.
+    uint32_t slot_id = 0;
     if(copy_u32_from_kernel(&slot_id, entry->ctx + 0x1c) || slot_id != id)
+    {
         fself_p3_count(&shared_area.fself_p3.ctx_alias);
+        KLOGK(KLOGK_URGENT, "P3 loadable ctx alias id=%u slot=%u ctx=%lx",
+              id, slot_id, entry->ctx);
+        fself_p3_fail(FSELF_P3_FAIL_AUTHINFO);
+        return FSELF_P3_DENIED;
+    }
     if(!get_context_fself_info(entry->ctx, &e_type, &is_ps4, authinfo, &have_authinfo))
     {
         fself_p3_fail(FSELF_P3_FAIL_AUTHINFO);

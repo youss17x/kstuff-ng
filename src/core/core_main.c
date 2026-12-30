@@ -1974,9 +1974,10 @@ if (fwver < 0x1400) {
     }
     LOAD_LOG("kstuff-ng: DIAG H8 kelf/uelf built for all cpus; installing IDT/TSS hooks\n"); diag_settle(120000);
     load_stamp("per-cpu images built");
-    if(no_tf)
     {
-        // Sysent copies, the ShellCore sysentvec and later fpkg state are all allocated after the hooks go in; make sure one block holds them.
+        // Sysent copies and the ShellCore sysentvec are allocated after IDT/TSS
+        // handover (which overwrites r0gdb's IST3/IST4 gates on all firmwares);
+        // ensure one pool block already has headroom and freeze further growth.
         int room = 0;
         for(int i = 0; i < KMALLOC_SLOTS; i += 2)
             if(mem_blocks[i + 1] - mem_blocks[i] >= KMALLOC_CHUNK_SIZE / 2)
@@ -2528,6 +2529,7 @@ if (fwver < 0x1400) {
         }
 #endif
     }
+    r0gdb_restore_affinity();
     notify("Welcome To Kstuff NG 1.06 + SUD (Test by youss17x)\nPlayStation 5 FW: %x.%02x (%s) | Unofficial SUD Test\nBy EchoStretch, Drakmor, Pharaoh2k, Mart, ArkSama and Fuuko",
            (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
     return 0;
